@@ -1,8 +1,13 @@
 Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "WordFunc.nsh"
+!insertmacro VersionCompare
 Name "Nod"
 OutFile "${OUTPUT}"
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey /LANG=1033 "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=1033 "FileVersion" "${VERSION}"
 InstallDir "$LOCALAPPDATA\Programs\nod"
 InstallDirRegKey HKCU "Software\nod" "InstallDir"
 RequestExecutionLevel user
@@ -63,6 +68,25 @@ Function CheckInstallDirectory
     ClearErrors
 FunctionEnd
 
+Function CheckInstalledVersion
+  IfFileExists "$INSTDIR\.nod-installation" 0 installed_version_ready
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nod" "DisplayVersion"
+  ${If} $0 == ""
+    MessageBox MB_ICONSTOP "Nod could not verify the version already installed in this folder." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+  ${VersionCompare} "${VERSION}" "$0" $1
+  ${If} $1 != 1
+    MessageBox MB_ICONSTOP "This Nod installer is not newer than the version already installed." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+  installed_version_ready:
+  SetErrorLevel 0
+  ClearErrors
+FunctionEnd
+
 !macro CLOSE_NOD UN
 Function ${UN}CloseNod
   IfFileExists "$INSTDIR\nod.exe" 0 nod_closed
@@ -105,6 +129,7 @@ FunctionEnd
 
 Section "nod"
   Call CheckInstallDirectory
+  Call CheckInstalledVersion
   Call CloseNod
   SetShellVarContext current
   SetOutPath "$INSTDIR"

@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { serviceEnvironment } from '../process.ts';
 import type { ConnectedCli } from '../../ports/computer.ts';
 import { threadIdentity } from '../../ports/thread-identity.ts';
+import { createWorkspaceProvisioner, workspaceAlias } from './scoped-container.ts';
 import {
   appEnvironmentNamePattern,
   appEnvironmentNameMaxLength,
@@ -305,9 +306,11 @@ export type WorkspaceCommandLauncher = (
   options: SpawnOptionsWithoutStdio,
 ) => ChildProcessWithoutNullStreams;
 
+const defaultWorker = createWorkspaceProvisioner();
 export async function runWorkspaceCommand(options: {
   container: string;
   threadId: string;
+  resolveWorker?: (template: string, thread: string) => Promise<string>;
   args: string[];
   input?: string;
   environment?: Record<string, string>;
@@ -322,6 +325,11 @@ export async function runWorkspaceCommand(options: {
   if (!/^nod-workspace(?:-[a-zA-Z0-9_-]+)?$/.test(options.container))
     throw new Error('WORKSPACE_CONTAINER must identify a Nod workspace.');
   const id = threadIdentity(options.threadId);
+  options.signal?.throwIfAborted();
+  const worker = process.env.NOD_WORKSPACE_PROXY === '1'
+    ? workspaceAlias(options.container, id)
+    : await (options.resolveWorker ?? defaultWorker.ensure)(options.container, id);
+  options.signal?.throwIfAborted();
   const launch = (workdir: string) => () =>
     (options.spawn ?? spawn)(
       'docker',
@@ -332,7 +340,7 @@ export async function runWorkspaceCommand(options: {
         options.cli ? `${connectedUser(options.cli)}:1002` : 'node',
         '--workdir',
         workdir,
-        options.container,
+        worker,
         '/usr/bin/python3',
         '-I',
         '-u',

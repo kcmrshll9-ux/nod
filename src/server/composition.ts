@@ -1635,6 +1635,23 @@ async function initializeApplication(
         );
         return result;
       }
+      if (action === 'NOD_prepared_update' || action === 'NOD_task_stop') {
+        const { title, scope, ...input } = args;
+        const current = action === 'NOD_prepared_update'
+          ? await proactivity.controlTarget(input, provenance)
+          : await tasks.stopTarget(provenance.threadId, z.uuid().optional().parse(input.id));
+        if (!isDeepStrictEqual(current, args))
+          throw Object.assign(new Error('The selected work changed. Ask for the action again.'), { notRun: true });
+        let result: unknown;
+        if (action === 'NOD_prepared_update') {
+          const { id, state, snoozedUntil, feedback } = await proactivity.control(input, provenance);
+          result = { id, state, snoozedUntil, feedback };
+        } else {
+          result = await tasks.execute(provenance, { action: 'stop', ...input }, provenance.sourceMessageId);
+        }
+        await ledger.action(provenance.turnId, action, provenance.basis ?? { kind: 'approved' }, actionTarget(action, args));
+        return result;
+      }
       const turnLock = provenance.signal
         ? { turnId: provenance.turnId, signal: provenance.signal }
         : provenance.turnId;
@@ -1989,6 +2006,7 @@ async function initializeApplication(
         isComputerAction(action)
       )
         return;
+      if (action === 'NOD_prepared_update' || action === 'NOD_task_stop') return;
       if (action === 'NOD_limits_update') limitsInput.parse(args);
       else if (action.startsWith('NOD_')) {
         if (
@@ -2626,6 +2644,19 @@ async function initializeApplication(
       taskLedger: tasks.read,
       task: async (turn, raw, sourceMessageId, priorMessageId, priorHandoff, sourcePrompt) => {
         const request = raw as { action?: unknown; model?: unknown } | undefined;
+        if (request?.action === 'stop') {
+          if (!sourceMessageId || !(await pool.query(
+            'SELECT 1 FROM turns WHERE id=$1 AND owner_id=$2 AND task_id IS NULL AND session_id=thread_id AND thread_id=$3',
+            [turn.turnId, ownerId, turn.threadId],
+          )).rowCount) throw new Error('Only the main chat can stop tasks.');
+          const { id } = z.object({ action: z.literal('stop'), id: z.uuid().optional() }).strict().parse(raw);
+          const target = await tasks.stopTarget(turn.threadId, id);
+          const verdict = await trust.check(turn, 'NOD_task_stop', target);
+          return approvals.request(turn, 'NOD_task_stop', target, {
+            sourceMessageId, allowed: !verdict.confirm,
+            ...(verdict.confirm ? { details: { reason: verdict.reason } } : { basis: verdict.basis }),
+          });
+        }
         if (request?.action === 'start' && request.model) {
           const current = (
             await pool.query<{ proactive: boolean; chat: boolean }>(
@@ -2673,11 +2704,22 @@ async function initializeApplication(
           validateScheduledInstructions(origin.scheduleInstruction);
         await tasks.inherit(turn);
       },
-      connections: async (...args) => {
-        const result = await integrations.manageConnections(...args);
+      connections: async (action, service, turn, proposal, newAccount, query, connectionId, signal) => {
+        let record: (() => Promise<unknown>) | undefined;
+        const result = await integrations.manageConnections(
+          action, service, turn, proposal, newAccount, query, connectionId,
+          async (target) => {
+            if (!turn) throw new Error('App setup needs an active owner request.');
+            const verdict = await trust.check(turn, 'NOD_connection_setup', target, signal);
+            if (verdict.confirm)
+              throw new Error('App setup needs the owner to specify the exact service, account and connection method in chat or choose Connect in Apps.');
+            signal?.throwIfAborted();
+            record = () => ledger.action(turn.turnId, 'NOD_connection_setup', verdict.basis, actionTarget('NOD_connection_setup', target));
+          },
+        );
+        await record?.();
         if (!('url' in result) || !('name' in result) || typeof result.name !== 'string')
           return result;
-        const turn = args[2];
         try {
           if (!turn) throw new Error('The connection needs an active conversation.');
           const message = await communication.present(
@@ -2802,8 +2844,12 @@ async function initializeApplication(
         if (action === 'prepared_list')
           return untrustedBlock('prepared work', JSON.stringify(await proactivity.prepared(args)));
         if (action === 'prepared_update') {
-          const { id, state, snoozedUntil, feedback } = await proactivity.control(args, turn);
-          return { id, state, snoozedUntil, feedback };
+          const target = await proactivity.controlTarget(args, turn);
+          const verdict = await trust.check(turn, 'NOD_prepared_update', target, signal);
+          return approvals.request(turn, 'NOD_prepared_update', target, {
+            ...provenance, signal, admit, allowed: !verdict.confirm,
+            ...(verdict.confirm ? { details: { reason: verdict.reason } } : { basis: verdict.basis }),
+          });
         }
         if (action === 'bug_report_draft' || action === 'bug_report_send') {
           if (!readyDrafts().configured)

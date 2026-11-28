@@ -370,6 +370,7 @@ export async function createDiscoveredConnections(
     turn?: TurnRef,
     returnTo?: ReturnTarget,
     localOrigin?: string,
+    authorizeSetup?: (target: Record<string, unknown>) => Promise<void>,
   ) {
     const parsed = proposalSchema.parse(input);
     const reviewed = apps.get(parsed.service);
@@ -398,11 +399,14 @@ export async function createDiscoveredConnections(
     const setupUrl = parsed.setupUrl
       ? (await options.transport.validateEndpoint(parsed.setupUrl)).replace(/\/$/, '')
       : null;
+    let selectedAccount: string | undefined;
     if (parsed.connectionId) {
       const existing = await account(parsed.connectionId);
+      selectedAccount = existing.account_name;
       if (existing.service !== parsed.service) throw error('The selected service changed.');
       name = existing.name;
     }
+    await authorizeSetup?.({ ...parsed, operation: 'propose', name, account: selectedAccount });
     const id = randomUUID();
     const paths: AccessPath[] = [];
     for (const [index, path] of parsed.paths.entries()) {
@@ -452,8 +456,8 @@ export async function createDiscoveredConnections(
     );
     return { id, name };
   }
-  async function propose(input: unknown, turn?: TurnRef, returnTo?: ReturnTarget) {
-    const { id, name } = await create(input, turn, returnTo);
+  async function propose(input: unknown, turn?: TurnRef, returnTo?: ReturnTarget, authorizeSetup?: (target: Record<string, unknown>) => Promise<void>) {
+    const { id, name } = await create(input, turn, returnTo, undefined, authorizeSetup);
     return { name, url: `/apps?connect=${id}` };
   }
   const locals = new Map<string, { transport: DiscoveredTransport; oauth: DiscoveredOAuth }>();

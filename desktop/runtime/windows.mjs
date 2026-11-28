@@ -15,12 +15,12 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { basename, isAbsolute, join, resolve } from 'node:path';
-import { Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
-import { assetHash, resumableDownload, timeLeft } from './assets.mjs';
+import { assetHash, downloadVerifiedFile } from './assets.mjs';
 import { execute, finishRuntime } from './index.mjs';
 import { startupWslCode } from '../../src/shared/startup-feedback-facts.mjs';
+import { compareWindowsVersions, windowsPublisher } from '../main/windows-update-security.mjs';
 
 const holders = new Map();
 const distributionName = (root) =>
@@ -30,10 +30,7 @@ const generatedComputerPath = (path, distribution) =>
   isAbsolute(path) &&
   resolve(path) === path &&
   new RegExp(`^${distribution}-[a-zA-Z0-9]{6}$`).test(basename(path));
-export const windowsPublisher = Object.freeze({
-  name: 'n8n GmbH',
-  profile: '1.3.6.1.4.1.311.97.516399124.569093350.771684794.174905458',
-});
+export { windowsPublisher };
 
 export function windowsEnvironment() {
   const environment = Object.fromEntries(
@@ -154,68 +151,6 @@ export async function installWsl({ signal } = {}) {
   );
 }
 
-async function download(
-  { url, bytes, sha256 },
-  path,
-  { signal, fetch, onProgress = () => {}, stallTimeout = 5 * 60_000 },
-) {
-  signal?.throwIfAborted();
-  const saved = await lstat(path).catch((error) => {
-    if (error.code !== 'ENOENT') throw error;
-  });
-  if (saved?.isFile() && saved.size === bytes) {
-    if ((await assetHash(path, signal)) === sha256) {
-      onProgress(1);
-      return;
-    }
-    await rm(path, { force: true });
-  }
-  const stalled = new AbortController();
-  const downloadSignal = AbortSignal.any([...(signal ? [signal] : []), stalled.signal]);
-  let timer;
-  const alive = () => {
-    clearTimeout(timer);
-    timer = setTimeout(
-      () => stalled.abort(new Error('The Nod download stopped receiving data.')),
-      stallTimeout,
-    );
-    timer.unref?.();
-  };
-  const { start, stream, interrupted } = await resumableDownload(url, path, {
-    bytes,
-    fetch,
-    signal: downloadSignal,
-    onData: alive,
-  });
-  const hash = createHash('sha256');
-  const estimate = timeLeft();
-  let received = 0;
-  let reported = 0;
-  const check = new Writable({
-    write(chunk, encoding, callback) {
-      received += chunk.length;
-      hash.update(chunk);
-      if (Date.now() - reported > 250) {
-        reported = Date.now();
-        onProgress(received / bytes, estimate(Math.max(0, received - start), bytes - received));
-      }
-      callback(received > bytes ? new Error('The Nod download is larger than expected.') : null);
-    },
-  });
-  try {
-    alive();
-    await pipeline(stream, check, { signal: downloadSignal });
-    if (received !== bytes || hash.digest('hex') !== sha256)
-      throw new Error('The Nod download failed its integrity check. Try again.');
-  } catch (error) {
-    if (!interrupted()) await rm(path, { force: true });
-    if (stalled.signal.aborted) throw stalled.signal.reason;
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export async function unsignedWindowsFiles(files, { release = false, signal } = {}) {
   const env = {
     ...windowsEnvironment(),
@@ -244,6 +179,22 @@ export async function unsignedWindowsFiles(files, { release = false, signal } = 
   return unsigned;
 }
 
+async function windowsInstallerVersion(file, { signal } = {}) {
+  const env = { ...windowsEnvironment(), NOD_VERSION_FILE: file };
+  return (
+    await execute(
+      join(env.SYSTEMROOT, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        "$ErrorActionPreference = 'Stop'; $version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:NOD_VERSION_FILE).ProductVersion; if (-not $version) { throw 'The Nod update installer has no product version.' }; $version",
+      ],
+      { env, signal, timeout: 30_000 },
+    )
+  ).trim();
+}
+
 export async function stageWindowsUpdate(
   candidate,
   {
@@ -254,11 +205,18 @@ export async function stageWindowsUpdate(
     includeRuntime = true,
     onProgress = () => {},
     unsigned = unsignedWindowsFiles,
+    installerVersion = windowsInstallerVersion,
     stallTimeout,
+    currentVersion,
   },
 ) {
+  let comparison;
+  try {
+    comparison = compareWindowsVersions(candidate?.version, currentVersion);
+  } catch {
+    throw new Error('The Nod update is invalid.');
+  }
   if (
-    !/^\d+\.\d+\.\d+$/.test(candidate?.version) ||
     candidate.installer?.file !== 'nod-Setup-x64.exe' ||
     candidate.runtime?.file !== 'nod-Runtime-win32-x64.tar.gz' ||
     [candidate.installer, candidate.runtime].some(
@@ -270,6 +228,7 @@ export async function stageWindowsUpdate(
     )
   )
     throw new Error('The Nod update is invalid.');
+  if (comparison <= 0) throw new Error('The Nod update is not newer than this app.');
   const target = join(directory, candidate.version);
   await mkdir(target, { recursive: true });
   for (const name of await readdir(directory))
@@ -288,7 +247,7 @@ export async function stageWindowsUpdate(
   const total = files.reduce((sum, file) => sum + file.bytes, 0);
   let done = 0;
   for (const file of files) {
-    await download(file, join(target, file.file), {
+    await downloadVerifiedFile(file, join(target, file.file), {
       signal,
       fetch,
       stallTimeout,
@@ -297,9 +256,21 @@ export async function stageWindowsUpdate(
     done += file.bytes;
     onProgress(done / total);
   }
-  if ((await unsigned([join(target, candidate.installer.file)], { signal })).length) {
-    await rm(join(target, candidate.installer.file), { force: true });
+  const installer = join(target, candidate.installer.file);
+  if ((await unsigned([installer], { signal })).length) {
+    await rm(installer, { force: true });
     throw new Error(`The Nod update is not signed by ${windowsPublisher.name}.`);
+  }
+  let signedVersion;
+  try {
+    signedVersion = await installerVersion(installer, { signal });
+  } catch (error) {
+    await rm(installer, { force: true });
+    throw error;
+  }
+  if (signedVersion !== candidate.version) {
+    await rm(installer, { force: true });
+    throw new Error('The Nod update installer version does not match the selected release.');
   }
   return target;
 }

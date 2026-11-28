@@ -352,7 +352,7 @@ export function createProactivity(options: {
     });
   }
 
-  async function ownerStarted(client: PoolClient, turn: TurnRef) {
+  async function ownerStarted(client: Pick<PoolClient, 'query'>, turn: TurnRef) {
     const root = await client.query<{ source: string; message_id: string | null }>(
       `WITH RECURSIVE lineage AS (
         SELECT id,parent_turn_id,source,message_id,0 AS depth FROM turns WHERE id=$1 AND owner_id=$2 AND thread_id=$3
@@ -1632,6 +1632,17 @@ export function createProactivity(options: {
     read,
     save,
     prepared,
+    async controlTarget(raw: Record<string, unknown>, turn: TurnRef) {
+      if (!(await ownerStarted(pool, turn)))
+        throw new Error('Only a turn started by an owner message can change prepared work.');
+      const input = ownerControl.parse(raw);
+      const { rows } = await pool.query<{ title: string }>(
+        "SELECT proposal->>'title' AS title FROM proactive_issues WHERE id=$1 AND owner_id=$2",
+        [input.id, ownerId],
+      );
+      if (!rows[0]) throw new Error('This prepared work is unavailable.');
+      return { ...input, title: rows[0].title };
+    },
     registerRoutes,
     forgetSource,
     due,

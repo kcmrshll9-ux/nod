@@ -944,3 +944,9 @@ function withOwnerIds<
     userMessages: words.userMessages?.map((message, index) => ({ ...message, id: ids[index] })),
   };
 }
+
+test('setup and work controls require authority for a mutation', () => {
+  for (const name of ['NOD_connection_setup', 'NOD_prepared_update', 'NOD_task_stop']) {
+    assert.equal(trustBasis({ run: true, because: 'read', terms: [] }, { action: { name, arguments: {} } }), undefined);
+  }
+});

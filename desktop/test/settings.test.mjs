@@ -115,7 +115,7 @@ import {
   startDesktopUpdateChecks,
 } from '../main/updates.mjs';
 import { createFlatpakUpdater } from '../main/flatpak-update.mjs';
-import { clearInstalledWindowsUpdates } from '../main/windows-update.mjs';
+import { clearInstalledWindowsUpdates, windowsInstallCommand } from '../main/windows-update.mjs';
 import {
   protectWindowsProfile,
   stageWindowsUpdate,
@@ -9251,11 +9251,17 @@ async function updatePreparation({
       pendingPreload: undefined,
       chromiumFetch: request,
       updateEvent: async () => {},
+      app: { getVersion: () => '0.1.0' },
       loadRuntime: async (url) =>
         url.endsWith('/windows.mjs')
           ? {
               stageWindowsUpdate: (candidate, options) =>
-                stageWindowsUpdate(candidate, { ...options, fetch: request, unsigned: signed }),
+                stageWindowsUpdate(candidate, {
+                  ...options,
+                  fetch: request,
+                  unsigned: signed,
+                  installerVersion: async () => candidate.version,
+                }),
             }
           : { prepareRuntimeUpdate: runtime },
       preloadUpdateImages: () => assert.fail('An unopened runtime cannot preload images.'),
@@ -9389,6 +9395,7 @@ test('Windows downloads stage the verified installer and fetch the runtime pack 
     ]);
   await installRuntime(bytes['nod-Runtime-win32-x64.tar.gz']);
   const directory = join(root, 'updates');
+  const installerVersion = async () => manifest.version;
   const updater = createDesktopUpdater({
     source: createUpdateSource({ sourceUrl: base, os: 'win32', fetch: request }),
     currentVersion: '0.1.0',
@@ -9399,6 +9406,8 @@ test('Windows downloads stage the verified installer and fetch the runtime pack 
         signal,
         fetch: request,
         unsigned: signed,
+        installerVersion,
+        currentVersion: '0.1.0',
       }),
     restart: async () => {},
   });
@@ -9426,6 +9435,8 @@ test('Windows downloads stage the verified installer and fetch the runtime pack 
     fetch: request,
     onProgress: (value) => progress.push(value),
     unsigned: signed,
+    installerVersion,
+    currentVersion: '0.1.0',
   });
   assert.deepEqual(downloads, ['nod-Runtime-win32-x64.tar.gz']);
   assert.ok(progress.length >= 2);
@@ -9497,6 +9508,8 @@ test('Windows downloads stage the verified installer and fetch the runtime pack 
       resourcesPath,
       fetch: request,
       unsigned: async (files) => (checked.push(...files), files),
+      installerVersion,
+      currentVersion: '0.1.0',
     }),
     { message: 'The Nod update is not signed by n8n GmbH.' },
   );
@@ -9514,6 +9527,8 @@ test('Windows downloads stage the verified installer and fetch the runtime pack 
         fetch: request,
         includeRuntime,
         unsigned: signed,
+        installerVersion,
+        currentVersion: '0.1.0',
       }),
     );
     await assert.rejects(stat(join(directory, candidate.version, candidate.installer.file)), {
@@ -11968,6 +11983,8 @@ async function updateDownloadFixture(t) {
     directory: join(root, 'updates'),
     resourcesPath: join(root, 'resources'),
     unsigned: async () => [],
+    installerVersion: async () => candidate.version,
+    currentVersion: '0.9.0',
     fetch: (url) => new Response(bytes[new URL(url).pathname.slice(1)]),
   };
   return { root, bytes, candidate, options, target: join(options.directory, candidate.version) };
@@ -12062,12 +12079,56 @@ test('Windows update staging checks cached hashes and removes an installer with 
     f.bytes[f.candidate.runtime.file],
   );
   await assert.rejects(
+    stageWindowsUpdate(f.candidate, {
+      ...f.options,
+      installerVersion: async () => '0.9.0',
+    }),
+    /installer version does not match the selected release/,
+  );
+  await assert.rejects(stat(join(f.target, f.candidate.installer.file)), { code: 'ENOENT' });
+  await assert.rejects(
+    stageWindowsUpdate(
+      { ...f.candidate, version: f.options.currentVersion },
+      { ...f.options, fetch: () => assert.fail('A stale update must not download.') },
+    ),
+    /not newer than this app/,
+  );
+  await assert.rejects(
     stageWindowsUpdate(
       { ...f.candidate, installer: { ...f.candidate.installer, bytes: -1 } },
       f.options,
     ),
     /update is invalid/,
   );
+});
+
+test('Windows installer launch rechecks its signed version and freshness', () => {
+  const { args, env } = windowsInstallCommand({
+    directory: 'C:\\updates\\0.10.0',
+    appPath: 'C:\\Programs\\nod\\nod.exe',
+    pid: 42,
+    version: '0.10.0',
+    currentVersion: '0.9.0',
+  });
+  const script = Buffer.from(args.at(-1), 'base64').toString('utf16le');
+  assert.match(script, /Get-AuthenticodeSignature/);
+  assert.match(script, /ProductVersion/);
+  assert.match(script, /NOD_UPDATE_PUBLISHER_PROFILE/);
+  assert.match(script, /\[version\]\$installerVersion -le \[version\]\$env:NOD_CURRENT_VERSION/);
+  assert.equal(env.NOD_UPDATE_VERSION, '0.10.0');
+  assert.equal(env.NOD_CURRENT_VERSION, '0.9.0');
+  for (const version of ['0.9.0', '0.8.0'])
+    assert.throws(
+      () =>
+        windowsInstallCommand({
+          directory: 'C:\\updates',
+          appPath: 'C:\\Programs\\nod\\nod.exe',
+          pid: 42,
+          version,
+          currentVersion: '0.9.0',
+        }),
+      /not newer than this app/,
+    );
 });
 
 test(
