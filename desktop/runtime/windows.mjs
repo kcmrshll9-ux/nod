@@ -21,6 +21,7 @@ import { createGunzip } from 'node:zlib';
 import { assetHash, resumableDownload, timeLeft } from './assets.mjs';
 import { execute, finishRuntime } from './index.mjs';
 import { startupWslCode } from '../../src/shared/startup-feedback-facts.mjs';
+import { compareWindowsVersions, windowsPublisher } from '../windows-update-security.mjs';
 
 const holders = new Map();
 const distributionName = (root) =>
@@ -30,10 +31,7 @@ const generatedComputerPath = (path, distribution) =>
   isAbsolute(path) &&
   resolve(path) === path &&
   new RegExp(`^${distribution}-[a-zA-Z0-9]{6}$`).test(basename(path));
-export const windowsPublisher = Object.freeze({
-  name: 'n8n GmbH',
-  profile: '1.3.6.1.4.1.311.97.516399124.569093350.771684794.174905458',
-});
+export { windowsPublisher };
 
 export function windowsEnvironment() {
   const environment = Object.fromEntries(
@@ -244,6 +242,22 @@ export async function unsignedWindowsFiles(files, { release = false, signal } = 
   return unsigned;
 }
 
+async function windowsInstallerVersion(file, { signal } = {}) {
+  const env = { ...windowsEnvironment(), NOD_VERSION_FILE: file };
+  return (
+    await execute(
+      join(env.SYSTEMROOT, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        "$ErrorActionPreference = 'Stop'; $version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:NOD_VERSION_FILE).ProductVersion; if (-not $version) { throw 'The Nod update installer has no product version.' }; $version",
+      ],
+      { env, signal, timeout: 30_000 },
+    )
+  ).trim();
+}
+
 export async function stageWindowsUpdate(
   candidate,
   {
@@ -254,11 +268,18 @@ export async function stageWindowsUpdate(
     includeRuntime = true,
     onProgress = () => {},
     unsigned = unsignedWindowsFiles,
+    installerVersion = windowsInstallerVersion,
     stallTimeout,
+    currentVersion,
   },
 ) {
+  let comparison;
+  try {
+    comparison = compareWindowsVersions(candidate?.version, currentVersion);
+  } catch {
+    throw new Error('The Nod update is invalid.');
+  }
   if (
-    !/^\d+\.\d+\.\d+$/.test(candidate?.version) ||
     candidate.installer?.file !== 'nod-Setup-x64.exe' ||
     candidate.runtime?.file !== 'nod-Runtime-win32-x64.tar.gz' ||
     [candidate.installer, candidate.runtime].some(
@@ -270,6 +291,7 @@ export async function stageWindowsUpdate(
     )
   )
     throw new Error('The Nod update is invalid.');
+  if (comparison <= 0) throw new Error('The Nod update is not newer than this app.');
   const target = join(directory, candidate.version);
   await mkdir(target, { recursive: true });
   for (const name of await readdir(directory))
@@ -297,9 +319,21 @@ export async function stageWindowsUpdate(
     done += file.bytes;
     onProgress(done / total);
   }
-  if ((await unsigned([join(target, candidate.installer.file)], { signal })).length) {
-    await rm(join(target, candidate.installer.file), { force: true });
+  const installer = join(target, candidate.installer.file);
+  if ((await unsigned([installer], { signal })).length) {
+    await rm(installer, { force: true });
     throw new Error(`The Nod update is not signed by ${windowsPublisher.name}.`);
+  }
+  let signedVersion;
+  try {
+    signedVersion = await installerVersion(installer, { signal });
+  } catch (error) {
+    await rm(installer, { force: true });
+    throw error;
+  }
+  if (signedVersion !== candidate.version) {
+    await rm(installer, { force: true });
+    throw new Error('The Nod update installer version does not match the selected release.');
   }
   return target;
 }
