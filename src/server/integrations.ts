@@ -26,7 +26,7 @@ import {
   DiscoveredConnectionError,
   type createDiscoveredConnections,
 } from './discovered-connections.ts';
-import { bundledApps } from './app-catalog.ts';
+import { appAccessPath, bundledApps } from './app-catalog.ts';
 import { afterRollback, transaction } from './transaction.ts';
 import type { WorkAdmission } from './work-admission.ts';
 import type { SiteIcon } from '../ports/link-preview.ts';
@@ -1123,9 +1123,12 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
     connectionId: string,
     returnTo: ReturnTarget,
     turn?: TurnRef,
+    authorize?: (target: Record<string, unknown>) => Promise<void>,
   ) {
     if (slug === retiredNotionMcp) throw new IntegrationError(retiredNotionMessage, 409);
     const row = await selectConnection(configuredOwner, slug, connectionId, true);
+    await authorize?.({ operation: 'reconnect', service: slug, provider: row.provider_id,
+      connectionId: row.id, accountName: row.account_name, accountEmail: row.account_email });
     if (protectedCallback(row))
       throw new IntegrationError(
         'This sign-in is finishing. Wait for its result before starting again.',
@@ -2934,6 +2937,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
       newAccount?: boolean,
       query?: string,
       connectionId?: string,
+      authorize?: (target: Record<string, unknown>) => Promise<void>,
     ) => {
       if (connectionId !== undefined && (action !== 'connect' || newAccount === true))
         throw new IntegrationError(
@@ -3042,7 +3046,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
       if (action === 'propose') {
         if (!options.discovered)
           throw new IntegrationError('Discovered connections are unavailable.', 503);
-        return options.discovered.propose(proposal, turn);
+        return options.discovered.propose(proposal, turn, undefined, authorize);
       }
       const slug = slugSchema.parse(service === retiredNotionMcp ? 'notion' : service);
       if (service === retiredNotionMcp && connectionId)
@@ -3055,8 +3059,15 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
           .map(({ connectionId, accountName }) => ({ connectionId, accountName }));
         if (accounts.length && connectionId === undefined && newAccount !== true)
           return { name: serviceInfo(slug).name, accounts };
-        const result = await options.discovered.signIn(slug, turn, connectionId);
         const account = accounts.find((entry) => entry.connectionId === connectionId);
+        const definition = directApps.get(slug)!;
+        await authorize?.({
+          operation: connectionId ? 'reconnect' : newAccount ? 'add_account' : 'connect',
+          service: slug, name: definition.name,
+          ...(definition.instancePath ? { instancePath: definition.instancePath, auth: definition.auth } : { path: appAccessPath(definition) }),
+          ...(connectionId ? { connectionId, account: account?.accountName } : {}),
+        });
+        const result = await options.discovered.signIn(slug, turn, connectionId);
         return {
           ...result,
           operation: connectionId ? 'reconnect' : newAccount ? 'add_account' : 'connect',
@@ -3065,10 +3076,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
       }
       if (connectionId !== undefined) {
         const result = await reconnect(
-          slug,
-          z.uuid().parse(connectionId),
-          turn ? 'chat' : 'apps',
-          turn,
+          slug, z.uuid().parse(connectionId), turn ? 'chat' : 'apps', turn, authorize,
         );
         return { name: serviceInfo(slug).name, ...result, operation: 'reconnect' };
       }
@@ -3089,6 +3097,10 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
           accountEmail: row.account_email ?? undefined,
         }));
       if (accounts.length && newAccount !== true) return { name: serviceInfo(slug).name, accounts };
+      await authorize?.({
+        operation: newAccount ? 'add_account' : 'connect', service: slug, name: serviceInfo(slug).name,
+        provider: providerId, auth: 'managed sign-in',
+      });
       const result = await connect(slug, turn ? 'chat' : 'apps', turn);
       return {
         name: serviceInfo(slug).name,

@@ -5759,7 +5759,7 @@ test('remote runtime preparation rejects forged content IDs and changed installe
   );
 });
 
-test('a different verified runtime downloads into its own cache, survives corrupt downloads, and is reused without starting a VM', async (t) => {
+test('a changed runtime stays an inert download until the installed app authenticates its descriptor', async (t) => {
   const { prepareRuntimeUpdate } = await import('../runtime/assets.mjs');
   const current = await fixture(t);
   const installed = await installRuntimeArchive(current);
@@ -5793,25 +5793,21 @@ test('a different verified runtime downloads into its own cache, survives corrup
   };
   await assert.rejects(prepareRuntimeUpdate(next.release, options));
   assert.equal(await findRuntimeAssets(current), installed);
-  assert.deepEqual(
-    (await readdir(current.cacheRoot)).sort(),
-    [current.release.id, next.release.id].sort(),
-  );
-  assert.equal(await findRuntimeAssets({ ...options, release: next.release }), undefined);
+  assert.deepEqual(await readdir(current.cacheRoot), [current.release.id]);
   corrupt = false;
-  const prepared = await prepareRuntimeUpdate(next.release, options);
-  assert.notEqual(prepared, installed);
-  assert.equal(
-    await readFile(join(prepared, 'lima/bin/limactl'), 'utf8'),
-    'Synthetic second runtime',
-  );
-  assert.equal(await prepareRuntimeUpdate(next.release, options), prepared);
+  assert.equal(await prepareRuntimeUpdate(next.release, options), undefined);
+  assert.equal(await prepareRuntimeUpdate(next.release, options), undefined);
   assert.equal(downloads, 2);
+  assert.equal(await findRuntimeAssets({ ...options, release: next.release }), undefined);
   assert.equal(await findRuntimeAssets(current), installed);
-  assert.deepEqual(
-    (await readdir(current.cacheRoot)).sort(),
-    [current.release.id, next.release.id].sort(),
-  );
+  await writeFile(join(current.resourcesPath, 'runtime-release.json'), JSON.stringify(next.release));
+  const activated = await ensureRuntimeAssets({
+    resourcesPath: current.resourcesPath,
+    cacheRoot: current.cacheRoot,
+    fetch: () => assert.fail('The signed app should reuse the downloaded archive.'),
+  });
+  assert.equal(await readFile(join(activated, 'lima/bin/limactl'), 'utf8'), 'Synthetic second runtime');
+  assert.equal(downloads, 2);
 });
 
 test('runtime cleanup removes only old unmounted packs and leftovers inside the managed cache', async (t) => {

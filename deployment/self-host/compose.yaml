@@ -19,6 +19,7 @@ services:
       NOD_AUTH_TOKEN: ${NOD_AUTH_TOKEN:?Run sh setup.sh first}
       NOD_VAULT_KEY: ${NOD_VAULT_KEY:?Run sh setup.sh first}
       DATABASE_URL: ${DATABASE_URL:-postgresql://nod:${NOD_POSTGRES_PASSWORD:?Run sh setup.sh first}@postgres:5432/nod}
+      NOD_WORKSPACE_PROXY: "1"
       DOCKER_HOST: tcp://runtime:2375
       WORKSPACE_CONTAINER: nod-workspace-${COMPOSE_PROJECT_NAME:-nod-server}
       BROWSER_CONTAINER: nod-browser-${COMPOSE_PROJECT_NAME:-nod-server}
@@ -68,16 +69,18 @@ services:
       retries: 30
 
   runtime:
-    image: node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
+    image: nod-server:${NOD_IMAGE_TAG:-local}
+    pull_policy: never
+    user: root
     restart: unless-stopped
     init: true
-    command: ['node', '/app/docker-proxy.mjs']
+    command: ['node', '/app/deployment/self-host/docker-proxy.mjs']
     environment:
       WORKSPACE_CONTAINER: nod-workspace-${COMPOSE_PROJECT_NAME:-nod-server}
       BROWSER_CONTAINER: nod-browser-${COMPOSE_PROJECT_NAME:-nod-server}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ./docker-proxy.mjs:/app/docker-proxy.mjs:ro
+      - ./docker-proxy.mjs:/app/deployment/self-host/docker-proxy.mjs:ro
     networks: [control]
     read_only: true
     cap_drop: [ALL]

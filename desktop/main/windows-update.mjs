@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { readdir, rm } from 'node:fs/promises';
 import { join, win32 } from 'node:path';
+import { compareWindowsVersions, windowsPublisher } from './windows-update-security.mjs';
 
 export async function clearInstalledWindowsUpdates(directory, version) {
   const names = await readdir(directory).catch((error) => {
@@ -18,11 +19,23 @@ export function windowsInstallCommand({
   pid,
   systemRoot = 'C:\\Windows',
   relaunch = true,
+  version,
+  currentVersion,
 }) {
+  if (compareWindowsVersions(version, currentVersion) <= 0)
+    throw new Error('The Nod update is not newer than this app.');
   const script = [
     "$ErrorActionPreference = 'Stop'",
     'Wait-Process -Id ([int]$env:NOD_UPDATE_PID) -Timeout 300 -ErrorAction SilentlyContinue',
-    `$installer = Start-Process -FilePath (Join-Path $env:NOD_UPDATE_DIRECTORY 'nod-Setup-x64.exe') -ArgumentList ('/S /D=' + $env:NOD_UPDATE_TARGET) -Wait -PassThru`,
+    "$installerPath = Join-Path $env:NOD_UPDATE_DIRECTORY 'nod-Setup-x64.exe'",
+    '$signature = Get-AuthenticodeSignature -LiteralPath $installerPath',
+    '$certificate = $signature.SignerCertificate',
+    "$trusted = $signature.Status -eq 'Valid' -and $certificate.GetNameInfo('SimpleName', $false) -eq $env:NOD_UPDATE_PUBLISHER -and @($certificate.EnhancedKeyUsageList.ObjectId) -contains $env:NOD_UPDATE_PUBLISHER_PROFILE",
+    "if (-not $trusted) { throw 'The Nod update installer signature is invalid.' }",
+    '$installerVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($installerPath).ProductVersion',
+    "if ($installerVersion -ne $env:NOD_UPDATE_VERSION) { throw 'The Nod update installer version does not match the selected release.' }",
+    "if ([version]$installerVersion -le [version]$env:NOD_CURRENT_VERSION) { throw 'The Nod update is not newer than this app.' }",
+    `$installer = Start-Process -FilePath $installerPath -ArgumentList ('/S /D=' + $env:NOD_UPDATE_TARGET) -Wait -PassThru`,
     'if ($installer.ExitCode -ne 0) { exit $installer.ExitCode }',
     "if ($env:NOD_UPDATE_RELAUNCH -eq '1') { Start-Process -FilePath (Join-Path $env:NOD_UPDATE_TARGET 'nod.exe') }",
   ].join('\n');
@@ -41,6 +54,10 @@ export function windowsInstallCommand({
       NOD_UPDATE_DIRECTORY: directory,
       NOD_UPDATE_TARGET: win32.dirname(appPath),
       NOD_UPDATE_RELAUNCH: relaunch ? '1' : '0',
+      NOD_UPDATE_VERSION: version,
+      NOD_CURRENT_VERSION: currentVersion,
+      NOD_UPDATE_PUBLISHER: windowsPublisher.name,
+      NOD_UPDATE_PUBLISHER_PROFILE: windowsPublisher.profile,
     },
   };
 }

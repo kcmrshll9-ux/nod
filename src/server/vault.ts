@@ -897,18 +897,24 @@ export async function createVault(pool: Pool, options: VaultOptions) {
     return entry;
   }
 
-  async function currentTurn(
+  async function credentialLease(
     database: Pick<PoolClient, 'query'>,
-    turn: TurnRef,
+    turn: TurnRef & { fenceToken: number },
     ownerId: string,
     lock = '',
   ) {
-    const { rows } = await database.query<{ id: string; started_at: Date | null }>(
-      `SELECT u.id,u.started_at FROM turns u JOIN threads th ON th.id=u.thread_id
-       WHERE u.id=$1 AND u.owner_id=$2 AND u.thread_id=$3 AND u.status='running' AND th.archived_at IS NULL${lock}`,
-      [turn.turnId, ownerId, turn.threadId],
+    const start = performance.now();
+    const { rows } = await database.query<{ remaining: number }>(
+      `SELECT floor(extract(epoch FROM (u.lease_expires_at-clock_timestamp()))*1000)::int AS remaining
+       FROM turns u JOIN threads th ON th.id=u.thread_id
+       WHERE u.id=$1 AND u.owner_id=$2 AND u.thread_id=$3 AND u.status='running'
+         AND u.fence_token=$4 AND u.lease_expires_at>clock_timestamp() AND th.archived_at IS NULL${lock}`,
+      [turn.turnId, ownerId, turn.threadId, turn.fenceToken],
     );
-    return rows.length === 1 ? rows[0] : undefined;
+    const remaining = Math.floor((rows[0]?.remaining ?? 0) - (performance.now() - start));
+    if (remaining <= 0)
+      throw new VaultUseError('This task step is no longer active. No credentials were entered.', 409, true);
+    return remaining;
   }
 
   async function rootTurn(database: Pick<PoolClient, 'query'>, turn: TurnRef, ownerId: string) {
@@ -990,7 +996,7 @@ export async function createVault(pool: Pool, options: VaultOptions) {
     return { ...input, origin, usernameSelector };
   }
 
-  async function fill(turn: TurnRef, ownerId: string, entryId: string, raw: SignInInput) {
+  async function fill(turn: TurnRef & { fenceToken: number }, ownerId: string, entryId: string, raw: SignInInput) {
     if (ownerId !== owner) throw new VaultError('This task belongs to another owner.', 409);
     const input = await inspectRequest(browserOf(turn), raw);
     const root = await rootTurn(pool, turn, ownerId);
@@ -1008,8 +1014,7 @@ export async function createVault(pool: Pool, options: VaultOptions) {
       },
       {
         prepare: async (client) => {
-          if (!(await currentTurn(client, turn, ownerId, ' FOR UPDATE OF u NOWAIT')))
-            throw new VaultError('This task step is no longer active.', 409);
+          await credentialLease(client, turn, ownerId, ' FOR UPDATE OF u NOWAIT');
           const row = (
             await client.query<EntryRow>(
               'SELECT * FROM vault_entries WHERE id=$1 AND owner_id=$2 AND origin=ANY($3::text[]) FOR SHARE',
@@ -1043,6 +1048,7 @@ export async function createVault(pool: Pool, options: VaultOptions) {
           )
             return false;
         },
+        beforeEntry: async () => AbortSignal.timeout(await credentialLease(pool, turn, ownerId)),
         perform: async (signal) => {
           await options.inject(
             {
@@ -1071,7 +1077,7 @@ export async function createVault(pool: Pool, options: VaultOptions) {
   }
 
   async function authenticatorLogin(
-    turn: TurnRef,
+    turn: TurnRef & { fenceToken: number },
     ownerId: string,
     rawOrigin: string,
     savedLoginId?: string,
@@ -1087,6 +1093,7 @@ export async function createVault(pool: Pool, options: VaultOptions) {
     if (!rows.length) return undefined;
     const credentialKey = await key();
     const entered = (await lastEntry(pool, root, origin))?.item_id;
+    await credentialLease(pool, turn, ownerId);
     const candidates = rows.filter((entry) => {
       if ((entered && entry.id !== entered) || (savedLoginId && entry.id !== savedLoginId))
         return false;

@@ -1215,6 +1215,16 @@ export function createTasks(options: {
     context,
     resolveReply,
     chatCommand,
+    async stopTarget(thread: string, id?: string) {
+      if (!id) return { scope: 'all background work in this conversation' };
+      const { rows } = await pool.query<{ title: string }>(
+        `SELECT t.title FROM tasks t JOIN turns u ON u.id=t.turn_id AND u.owner_id=t.owner_id
+         WHERE t.id=$1 AND t.owner_id=$2 AND u.thread_id=$3 AND t.state='open'`,
+        [id, ownerId, thread],
+      );
+      if (!rows[0]) throw new Error('This task is unavailable.');
+      return { id, title: rows[0].title };
+    },
     read: (thread?: string) => read(pool, { closed: true, thread }),
     resumeDue,
     wakeDue,

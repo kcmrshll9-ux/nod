@@ -513,6 +513,10 @@ export function actionTarget(
   details?: Record<string, unknown>,
 ) {
   const target = (() => {
+    if (action === 'NOD_task_stop') return words(args.title ?? args.scope)[0];
+    if (action === 'NOD_prepared_update') return listed([...words(args.action), ...words(args.title)]);
+    if (action === 'NOD_connection_setup')
+      return listed([...words(args.name ?? args.service), ...words(args.account)]);
     if (action === 'NOD_bug_report_send')
       return args.includeReport === true ? 'with a diagnostic report' : 'summary only';
     if (action === 'NOD_browser') {

@@ -348,7 +348,7 @@ export interface ThreadDependencies {
   speech: Pick<SpeechService, 'synthesize'> & Partial<Pick<SpeechService, 'configured'>>;
   audioReplies?: () => Promise<SpeechReplyMode>;
   requestCredential: (
-    turn: TurnRef,
+    turn: TurnRef & { fenceToken: number },
     input: Parameters<RuntimeContext['requestCredential']>[0],
     admit?: (asks: boolean, read?: boolean) => Promise<void>,
   ) => ReturnType<RuntimeContext['requestCredential']>;
@@ -372,6 +372,7 @@ export interface ThreadDependencies {
     newAccount?: boolean,
     query?: string,
     connectionId?: string,
+    signal?: AbortSignal,
   ) => Promise<unknown>;
   browserStep: (
     turn: TurnRef,
@@ -2801,11 +2802,12 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
       connections:
         connections &&
         fenced((action, service, proposal, newAccount, query, connectionId) =>
-          connections(action, service, ref, proposal, newAccount, query, connectionId),
+          connections(action, service, ref, proposal, newAccount, query, connectionId, signal),
         ),
-      requestCredential: fenced((input, admit) =>
-        dependencies.requestCredential(ref, input, admit),
-      ),
+      requestCredential: fenced((input, admit) => {
+        if (fenceToken === undefined) throw turnStopped();
+        return dependencies.requestCredential({ ...ref, fenceToken }, input, admit);
+      }),
       browserStep: fenced(
         (request: BrowserStep, admit?: (asks: boolean, read?: boolean) => Promise<void>) =>
           dependencies.browserStep(

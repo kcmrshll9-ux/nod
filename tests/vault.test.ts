@@ -36,7 +36,7 @@ async function seedTurns(pool: pg.Pool) {
     'CREATE TABLE threads(id uuid PRIMARY KEY,owner_id text NOT NULL,archived_at timestamptz)',
   );
   await pool.query(
-    "CREATE TABLE turns(id uuid PRIMARY KEY,parent_turn_id uuid,owner_id text NOT NULL,thread_id uuid NOT NULL REFERENCES threads(id),source text NOT NULL DEFAULT 'user',source_id text,status text NOT NULL DEFAULT 'running',waiting_reason text,background boolean NOT NULL DEFAULT false,started_at timestamptz,session_id uuid GENERATED ALWAYS AS (CASE WHEN background THEN id ELSE thread_id END) STORED)",
+    "CREATE TABLE turns(id uuid PRIMARY KEY,parent_turn_id uuid,owner_id text NOT NULL,thread_id uuid NOT NULL REFERENCES threads(id),source text NOT NULL DEFAULT 'user',source_id text,status text NOT NULL DEFAULT 'running',waiting_reason text,background boolean NOT NULL DEFAULT false,started_at timestamptz,fence_token integer NOT NULL DEFAULT 1,lease_expires_at timestamptz DEFAULT now() + interval '30 minutes',session_id uuid GENERATED ALWAYS AS (CASE WHEN background THEN id ELSE thread_id END) STORED)",
   );
   const threads = new Map<string, string>();
   const turn = async (owner = 'local-development', background = false) => {
@@ -53,7 +53,7 @@ async function seedTurns(pool: pg.Pool) {
       threadId,
       background,
     ]);
-    return { threadId, turnId };
+    return { threadId, turnId, fenceToken: 1 };
   };
   const archive = async (owner = 'local-development') => {
     await pool.query('UPDATE threads SET archived_at=now() WHERE id=$1', [threads.get(owner)]);
@@ -72,7 +72,7 @@ async function seedTurns(pool: pg.Pool) {
        SELECT $1,owner_id,thread_id,'resume',$3,id,clock_timestamp() FROM turns WHERE id=$2`,
       [turnId, ref.turnId, `${source}:${ref.turnId}`],
     );
-    return { threadId: ref.threadId, turnId };
+    return { threadId: ref.threadId, turnId, fenceToken: 1 };
   };
   return { turn, archive, wait, resume };
 }
@@ -94,6 +94,7 @@ async function vaultFixture() {
     url: 'https://example.com/login',
   });
   let cancelAtCommit: string | undefined;
+  let expireAtCommit: string | undefined;
   let absent: string | undefined;
   const database = new Proxy(pool, {
     get(target, member) {
@@ -105,6 +106,11 @@ async function vaultFixture() {
               if (key === 'query')
                 return async (...args: Parameters<typeof client.query>) => {
                   const value = await client.query(...args);
+                  if (args[0] === 'COMMIT' && expireAtCommit) {
+                    const turnId = expireAtCommit;
+                    expireAtCommit = undefined;
+                    await pool.query('UPDATE turns SET lease_expires_at=clock_timestamp() WHERE id=$1', [turnId]);
+                  }
                   if (args[0] === 'COMMIT' && cancelAtCommit) {
                     const turnId = cancelAtCommit;
                     cancelAtCommit = undefined;
@@ -139,6 +145,9 @@ async function vaultFixture() {
     app,
     vault,
     calls,
+    expireBeforeEntry(turnId: string) {
+      expireAtCommit = turnId;
+    },
     cancelBeforeEntry(turnId: string) {
       cancelAtCommit = turnId;
     },
@@ -153,6 +162,28 @@ async function vaultFixture() {
     },
   };
 }
+
+test('Vault requires the same live turn lease through private entry', { skip: !process.env.TEST_DATABASE_URL }, async () => {
+  const f = await vaultFixture();
+  try {
+    const login = await f.vault.saveLogin({
+      label: 'Example', origin: 'https://example.com', username: 'fixture', password: 'fixture',
+    });
+    const turn = await f.turn();
+    const fill = (ref: typeof turn) => f.vault.fill(ref, 'local-development', login.id, {
+      origin: login.origin, passwordSelector: '#password',
+    });
+    await assert.rejects(fill({ ...turn, fenceToken: 0 }), /no longer active/);
+    f.expireBeforeEntry(turn.turnId);
+    await assert.rejects(fill(turn), /no longer active/);
+    assert.equal(f.calls.injected, 0);
+    assert.deepEqual((await f.pool.query('SELECT status FROM vault_uses')).rows, [{ status: 'not_entered' }]);
+    assert.equal(await fill(await f.turn()), true);
+    assert.equal(f.calls.injected, 1);
+  } finally {
+    await f.close();
+  }
+});
 
 test(
   'a saved login stopped before entry enters nothing and stays not entered',

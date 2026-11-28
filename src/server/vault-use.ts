@@ -102,6 +102,7 @@ export async function createVaultUses(
     },
     operation: {
       prepare?(client: PoolClient): Promise<void | false>;
+      beforeEntry?(): Promise<AbortSignal>;
       perform(signal: AbortSignal): Promise<T>;
       complete?(client: PoolClient, result: T): Promise<void>;
     },
@@ -188,8 +189,18 @@ export async function createVaultUses(
       let stage: 'claim' | 'entry' | 'completion' = 'claim';
       try {
         if (signal.aborted) throw stoppedBeforeEntry();
+        let deadline: AbortSignal | undefined;
+        try {
+          deadline = await operation.beforeEntry?.();
+        } catch (error) {
+          if (error instanceof VaultUseError && error.notEntered) throw error;
+          report('claim', error);
+          throw new VaultUseError('The private entry lease could not be verified. Nothing was entered.', 409, true);
+        }
+        const entrySignal = deadline ? AbortSignal.any([signal, deadline]) : signal;
+        if (entrySignal.aborted) throw stoppedBeforeEntry();
         stage = 'entry';
-        const result = await operation.perform(signal);
+        const result = await operation.perform(entrySignal);
         stage = 'completion';
         await transaction(async (client) => {
           await operation.complete?.(client, result);

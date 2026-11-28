@@ -560,6 +560,68 @@ export async function installRuntimeArchive({
   }).done;
 }
 
+export async function downloadVerifiedFile(
+  { url, bytes, sha256 },
+  path,
+  { signal, fetch, onProgress = () => {}, stallTimeout = 5 * 60_000 },
+) {
+  signal?.throwIfAborted();
+  const saved = await lstat(path).catch((error) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (saved?.isFile() && saved.size === bytes) {
+    if ((await assetHash(path, signal)) === sha256) {
+      onProgress(1);
+      return;
+    }
+    await rm(path, { force: true });
+  }
+  const stalled = new AbortController();
+  const downloadSignal = AbortSignal.any([...(signal ? [signal] : []), stalled.signal]);
+  let timer;
+  const alive = () => {
+    clearTimeout(timer);
+    timer = setTimeout(
+      () => stalled.abort(new Error('The Nod download stopped receiving data.')),
+      stallTimeout,
+    );
+    timer.unref?.();
+  };
+  const { start, stream, interrupted } = await resumableDownload(url, path, {
+    bytes,
+    fetch,
+    signal: downloadSignal,
+    onData: alive,
+  });
+  const hash = createHash('sha256');
+  const estimate = timeLeft();
+  let received = 0;
+  let reported = 0;
+  const check = new Writable({
+    write(chunk, encoding, callback) {
+      received += chunk.length;
+      hash.update(chunk);
+      if (Date.now() - reported > 250) {
+        reported = Date.now();
+        onProgress(received / bytes, estimate(Math.max(0, received - start), bytes - received));
+      }
+      callback(received > bytes ? new Error('The Nod download is larger than expected.') : null);
+    },
+  });
+  try {
+    alive();
+    await pipeline(stream, check, { signal: downloadSignal });
+    if (received !== bytes || hash.digest('hex') !== sha256)
+      throw new Error('The Nod download failed its integrity check. Try again.');
+  } catch (error) {
+    if (!interrupted()) await rm(path, { force: true });
+    if (stalled.signal.aborted) throw stalled.signal.reason;
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function timeLeft(span = 45_000) {
   const samples = [];
   return (fetched, remaining) => {
@@ -801,5 +863,16 @@ export async function prepareRuntimeUpdate(release, options) {
     if (!found) throw new Error('The installed runtime could not be verified.');
     return found;
   }
-  return ensureRuntimeAssets({ ...options, release });
+  const root = runtimeCacheRoot(release, options.cacheRoot);
+  await mkdir(dirname(root), { recursive: true, mode: 0o700 });
+  await downloadVerifiedFile(
+    { ...release.archive, url: options.downloadUrl || release.url },
+    `${root}.${release.archive.sha256.slice(0, 12)}.download`,
+    {
+      fetch: options.fetch,
+      signal: options.signal,
+      onProgress: (progress) => options.onStatus?.({ phase: 'downloading', progress }),
+    },
+  );
+  return undefined;
 }

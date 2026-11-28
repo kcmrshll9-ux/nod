@@ -1746,6 +1746,7 @@ export function nodTools(
     bind(toolDefinitions.task, async (p) => {
       if (!context.task) throw new Error('Tasks are unavailable.');
       const result = await context.task(p);
+      if (p.action === 'stop') return confirm(result);
       if (context.taskContext || context.background) return result;
       if (p.action === 'start')
         return {

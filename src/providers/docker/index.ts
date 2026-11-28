@@ -2,6 +2,7 @@ import { posix, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { ConnectedCli, Workspace } from '../../ports/computer.ts';
 import { threadIdentity } from '../../ports/thread-identity.ts';
+import { createWorkspaceProvisioner } from './scoped-container.ts';
 import {
   runWorkspaceCommand,
   WorkspaceCommandError,
@@ -99,12 +100,15 @@ export function createDockerWorkspace(options: {
   container: string;
   workspaceRoot: string;
   spawn?: WorkspaceCommandLauncher;
+  resolveWorker?: (template: string, thread: string) => Promise<string>;
   ready?(signal?: AbortSignal): Promise<void>;
   available?(): boolean;
 }): Workspace {
+  const workers = createWorkspaceProvisioner();
   const command = (threadId: string, args: string[], input: CommandInput) =>
     runWorkspaceCommand({
       container: options.container,
+      resolveWorker: options.resolveWorker ?? workers.ensure,
       threadId,
       args,
       ...input,
@@ -117,7 +121,7 @@ export function createDockerWorkspace(options: {
         return command(threadId, args, input);
       }
     : command;
-  return createCommandWorkspace({
+  const workspace = createCommandWorkspace({
     workspaceRoot: options.workspaceRoot,
     instructions:
       'Installed: Node, Python (pypdf, pdfplumber, pillow_heif, openpyxl, python-docx, python-pptx), LibreOffice (soffice), ffmpeg, yt-dlp, poppler-utils, qpdf, Ghostscript, Tesseract OCR, git, curl, ripgrep, jq and pipx. Install trusted Python libraries with pip install <package>, trusted CLIs with npm install -g <package> or pipx install <package>; /home/node persists across tasks and restarts. You have no sudo or display, so use a CLI or a web app in the browser, and IPv4 for internet access. Keep outputs in this workspace and never install on the owner\u2019s device.',
@@ -125,6 +129,13 @@ export function createDockerWorkspace(options: {
     runConnectedCommand: run,
     available: options.available,
   });
+  return {
+    ...workspace,
+    async dispose() {
+      await workspace.dispose();
+      await workers.close();
+    },
+  };
 }
 
 type CommandInput = {

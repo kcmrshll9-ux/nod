@@ -1,7 +1,9 @@
 import http from 'node:http';
+import { createWorkspaceProvisioner } from '../../src/providers/docker/scoped-container.ts';
 import { pathToFileURL } from 'node:url';
 
 export function createRuntimeProxy({
+  workers = createWorkspaceProvisioner(),
   socketPath = '/var/run/docker.sock',
   workspace = process.env.WORKSPACE_CONTAINER,
   browser = process.env.BROWSER_CONTAINER,
@@ -15,6 +17,9 @@ export function createRuntimeProxy({
   const handle = async (request, response, source = request) => {
     const path = request.url?.replace(/^\/v1\.\d+(?=\/)/, '') || '';
     const method = request.method;
+    let upstreamPath = request.url;
+    const alias = path.match(/^\/containers\/([^/]+)\.(?:thread)\.([a-zA-Z0-9_-]{1,100})\/(json|exec)$/);
+    const thread = alias?.[1] === workspace && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(alias[2]) ? alias[2] : undefined;
     const now = Date.now();
     for (const [id, created] of executions) if (now - created > 3_600_000) executions.delete(id);
     let body;
@@ -32,9 +37,9 @@ export function createRuntimeProxy({
       const create = path.match(/^\/containers\/([^/]+)\/exec$/);
       const inspect = path.match(/^\/containers\/([^/]+)\/json$/);
       const execute = path.match(/^\/exec\/([a-f0-9]{64})\/(start|json)$/);
-      if (method === 'GET' && inspect && [workspace, browser].includes(inspect[1])) {
+      if (method === 'GET' && inspect && (thread || [workspace, browser].includes(inspect[1]))) {
         inspecting = inspect[1];
-      } else if (method === 'POST' && create && [workspace, browser].includes(create[1])) {
+      } else if (method === 'POST' && create && (thread || create[1] === browser)) {
         if (executions.size >= 4096) return response.writeHead(503).end();
         body = await readJson(await source);
         const allowed = new Set([
@@ -79,7 +84,7 @@ export function createRuntimeProxy({
         } else if (body.User === 'node') {
           if (
             body.WorkingDir !== '/var/tmp' &&
-            !/^\/workspace\/[0-9a-f-]{36}$/.test(body.WorkingDir || '')
+            body.WorkingDir !== `/workspace/${thread}`
           )
             return denied(response);
         } else if (!/^[2-5]\d{4}:1002$/.test(body.User || '') || body.WorkingDir !== '/var/tmp')
@@ -96,6 +101,12 @@ export function createRuntimeProxy({
             return denied(response);
         } else if (execute[2] !== 'json' || method !== 'GET') return denied(response);
       } else return denied(response);
+      if (thread && inspecting)
+        upstreamPath = request.url.replace(`/containers/${alias[1]}.thread.${thread}/`, `/containers/${workspace}/`);
+      if (thread && creating) {
+        const id = await workers.ensure(workspace, thread);
+        upstreamPath = request.url.replace(`/containers/${alias[1]}.thread.${thread}/`, `/containers/${id}/`);
+      }
       const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
       const headers = bytes
         ? { 'Content-Type': 'application/json', 'Content-Length': bytes.length }
@@ -104,7 +115,7 @@ export function createRuntimeProxy({
         headers.Connection = 'Upgrade';
         headers.Upgrade = 'tcp';
       }
-      const upstream = http.request({ socketPath, path: request.url, method, headers });
+      const upstream = http.request({ socketPath, path: upstreamPath, method, headers });
       upstream.on('error', () => {
         if (!response.headersSent) response.writeHead(502).end('Runtime unavailable.');
         else response.destroy();
@@ -187,6 +198,7 @@ export function createRuntimeProxy({
   gateway.headersTimeout = 10_000;
   gateway.requestTimeout = 30_000;
   gateway.maxHeadersCount = 32;
+  gateway.on('close', () => void workers.close().catch(() => {}));
   return gateway;
 }
 
@@ -227,4 +239,11 @@ async function readJson(stream) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
-  createRuntimeProxy().listen(2375, '0.0.0.0');
+  {
+    const workers = createWorkspaceProvisioner();
+    const gateway = createRuntimeProxy({ workers }).listen(2375, '0.0.0.0');
+    process.once('SIGTERM', () => {
+      gateway.close();
+      void workers.close().then(() => process.exit(0), () => process.exit(1));
+    });
+  }

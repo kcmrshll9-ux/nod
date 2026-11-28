@@ -388,6 +388,7 @@ async function local(programPrefix = '') {
     run: (args: string[], options: Partial<Parameters<typeof runWorkspaceCommand>[0]> = {}) =>
       runWorkspaceCommand({
         container: 'nod-workspace-fixture',
+        resolveWorker: async () => 'nod-workspace-fixture',
         threadId: 'fixture',
         args,
         spawn: launch,
@@ -440,6 +441,7 @@ test('connected CLIs run only their sealed install with a clean environment', as
     ) =>
       runWorkspaceCommand({
         container: 'nod-workspace-fixture',
+        resolveWorker: async () => 'nod-workspace-fixture',
         threadId: 'fixture',
         args,
         environment: fields,
@@ -602,6 +604,7 @@ function fakeDocker(
     container: 'nod-workspace-fixture',
     workspaceRoot: '/synthetic',
     spawn: launch,
+    resolveWorker: async () => 'nod-workspace-fixture',
     ready,
   });
   const session = workspace.open({
@@ -649,6 +652,7 @@ test('an uncertain command is stopped once and the workspace keeps working', asy
   try {
     docker.launches[0]!.child.stderr.emit('data', 'synthetic transport error\n');
     docker.launches[0]!.child.emit('close', 1);
+    await new Promise(setImmediate);
     await docker.launches[1]!.cancelled;
     docker.exit(1, -15, 'cancelled');
     await assert.rejects(second, /Task cancelled/);
@@ -681,11 +685,13 @@ test('a command Nod stops at its output limit names the limit, and a Stop stays 
   const docker = fakeDocker(async () => ({ code: 0 }));
   try {
     const flooding = docker.session.exec('flood');
+    await new Promise(setImmediate);
     await docker.launches[0]!.request;
     const frame =
       JSON.stringify({ type: 'stdout', data: Buffer.alloc(16384).toString('base64') }) + '\n';
     for (let sent = 0; sent <= 16 * 1024 * 1024; sent += 16384)
       docker.launches[0]!.child.stdout.emit('data', frame);
+    await new Promise(setImmediate);
     await docker.launches[0]!.cancelled;
     docker.exit(0, -15, 'cancelled');
     await assert.rejects(flooding, {
@@ -695,13 +701,16 @@ test('a command Nod stops at its output limit names the limit, and a Stop stays 
 
     const stop = new AbortController();
     const stopped = docker.session.exec('stopped', { signal: stop.signal });
+    await new Promise(setImmediate);
     await docker.launches[1]!.request;
     stop.abort();
+    await new Promise(setImmediate);
     await docker.launches[1]!.cancelled;
     docker.exit(1, -15, 'cancelled');
     await assert.rejects(stopped, { uncertain: false, message: 'Task cancelled.' });
 
     const installing = docker.session.exec('install');
+    await new Promise(setImmediate);
     await docker.launches[2]!.request;
     docker.exit(2, -15, 'install');
     await assert.rejects(installing, {
@@ -750,13 +759,18 @@ if (process.env.NOD_TEST_WORKSPACE_IMAGE)
       const container = `nod-workspace-recovery-${randomUUID().slice(0, 8)}`;
       const docker = async (...args: string[]) =>
         (await promisify(execFile)('docker', args, { timeout: 30_000 })).stdout.trim();
-      t.after(() => docker('rm', '-f', container).catch(() => {}));
+      t.after(async () => {
+        await docker('rm', '-f', `${container}.active`).catch(() => {});
+        await docker('rm', '-fv', container).catch(() => {});
+      });
       await docker(
         'run',
         '-d',
         '--init',
         '--network',
         'none',
+        '--volume',
+        '/workspace',
         '--name',
         container,
         '--entrypoint',
@@ -765,14 +779,14 @@ if (process.env.NOD_TEST_WORKSPACE_IMAGE)
         'infinity',
       );
       const threadId = randomUUID();
-      await docker('exec', '--user', 'node', container, 'mkdir', `/workspace/${threadId}`);
+      await docker('exec', '--user', 'node', container, 'mkdir', '-p', `/workspace/${threadId}`);
       const daemons = async () =>
         Number(
           await docker(
             'exec',
             '--user',
             'node',
-            container,
+            `${container}.active`,
             'python3',
             '-c',
             [
@@ -786,6 +800,11 @@ if (process.env.NOD_TEST_WORKSPACE_IMAGE)
         );
       const run = (script: string) =>
         runWorkspaceCommand({ container, threadId, args: ['bash', '-c', script] });
+      const sibling = randomUUID();
+      await docker('exec', '--user', 'node', container, 'mkdir', '-p', `/workspace/${sibling}`);
+      const view = await run('pwd; ls -1 /workspace');
+      assert.equal(view.exitCode, 0);
+      assert.deepEqual(view.stdout.toString().trim().split('\n'), [`/workspace/${threadId}`, threadId]);
       const error = await run(
         'python3 -c \'import os,sys\nif os.fork(): sys.exit()\nos.setsid()\nif os.fork(): sys.exit()\nos.execve("/usr/bin/sleep",["/usr/bin/sleep","301"],{})\'; cd /; rm -r "/workspace/${threadId}"; sleep 1; kill -9 $PPID',
       ).then(
@@ -797,7 +816,7 @@ if (process.env.NOD_TEST_WORKSPACE_IMAGE)
       await error.stop();
       assert.equal(await daemons(), 0);
       assert.equal(await docker('inspect', '-f', '{{.State.Running}}', container), 'true');
-      await docker('exec', '--user', 'node', container, 'mkdir', `/workspace/${threadId}`);
+      await docker('exec', '--user', 'node', container, 'mkdir', '-p', `/workspace/${threadId}`);
       assert.equal((await run('echo available')).stdout.toString(), 'available\n');
     },
   );
@@ -883,6 +902,7 @@ test('self-hosted runtime limits Docker access to unprivileged execution in its 
     stream.pipe(stream);
   });
   const proxy = createRuntimeProxy({
+    workers: { ensure: async () => 'b'.repeat(64), close: async () => {} },
     socketPath: socket,
     workspace: 'nod-workspace-fixture',
     browser: 'nod-browser-fixture',
@@ -899,9 +919,11 @@ test('self-hosted runtime limits Docker access to unprivileged execution in its 
         body: JSON.stringify(body),
       }),
     });
+  const thread = randomUUID();
+  const scoped = `/v1.41/containers/nod-workspace-fixture.thread.${thread}/exec`;
   const command = {
     User: 'node',
-    WorkingDir: `/workspace/${randomUUID()}`,
+    WorkingDir: `/workspace/${thread}`,
     Cmd: ['python3', '-c', 'print("synthetic")'],
     AttachStdin: true,
     AttachStdout: true,
@@ -926,17 +948,18 @@ test('self-hosted runtime limits Docker access to unprivileged execution in its 
       { HostConfig: { Binds: ['/host:/host'] } },
     ])
       assert.equal(
-        (await call('/v1.41/containers/nod-workspace-fixture/exec', { ...command, ...change }))
+        (await call(scoped, { ...command, ...change }))
           .status,
         403,
       );
     assert.equal((await call('/containers/unrelated/exec', command)).status, 403);
     assert.equal((await call(`/exec/${executionId}/json`)).status, 403);
+    assert.equal((await call('/containers/nod-workspace-fixture/exec', command)).status, 403);
     assert.equal(forwarded.length, 0);
-    assert.equal((await call('/v1.41/containers/nod-workspace-fixture/exec', command)).status, 201);
+    assert.equal((await call(scoped, command)).status, 201);
     assert.equal(forwarded.length, 1);
     assert.deepEqual(forwarded[0], {
-      path: '/v1.41/containers/nod-workspace-fixture/exec',
+      path: `/v1.41/containers/${'b'.repeat(64)}/exec`,
       body: command,
     });
     const inspection = await call('/containers/nod-workspace-fixture/json');
@@ -950,7 +973,7 @@ test('self-hosted runtime limits Docker access to unprivileged execution in its 
     assert.equal((await call('/containers/unrelated/json')).status, 403);
     assert.equal(
       (
-        await call('/containers/nod-workspace-fixture/exec', {
+        await call(scoped, {
           ...command,
           User: '24000:1002',
           WorkingDir: '/var/tmp',
@@ -960,7 +983,7 @@ test('self-hosted runtime limits Docker access to unprivileged execution in its 
     );
     assert.equal(
       (
-        await call('/containers/nod-workspace-fixture/exec', {
+        await call(scoped, {
           ...command,
           WorkingDir: '/var/tmp',
         })
@@ -3001,7 +3024,10 @@ if (process.env.NOD_TEST_WORKSPACE_IMAGE)
       const threadId = randomUUID();
       const docker = async (...args: string[]) =>
         (await promisify(execFile)('docker', args, { timeout: 15_000 })).stdout.trim();
-      t.after(() => docker('rm', '-f', container).catch(() => {}));
+      t.after(async () => {
+        await docker('rm', '-f', `${container}.active`).catch(() => {});
+        await docker('rm', '-fv', container).catch(() => {});
+      });
       const server = `from http.server import HTTPServer,BaseHTTPRequestHandler
 class Handler(BaseHTTPRequestHandler):
  def do_POST(self):
@@ -3015,6 +3041,8 @@ server.serve_forever()`;
       await docker(
         'run',
         '-d',
+        '--volume',
+        '/workspace',
         '--name',
         container,
         '--network',
