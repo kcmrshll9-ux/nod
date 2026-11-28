@@ -3022,6 +3022,8 @@ async function installUpdate({ relaunch = true } = {}) {
       pid: process.pid,
       systemRoot: process.env.SystemRoot,
       relaunch,
+      version,
+      currentVersion: app.getVersion(),
     });
     await updateEvent('installer-launched', { version });
     installingUpdate = true;
@@ -3661,6 +3663,7 @@ else {
                 fetch: chromiumFetch,
                 includeRuntime,
                 onProgress: (progress) => report('downloading', progress),
+                currentVersion: app.getVersion(),
               });
               void updateEvent('download-finished', {
                 version,

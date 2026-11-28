@@ -104,13 +104,15 @@ async function start({ hold = false } = {}) {
   });
 }
 
-async function replace(directory, relaunch = true) {
+async function replace(directory, version, currentVersion, relaunch = true) {
   const { command, args, env } = windowsInstallCommand({
     directory,
     appPath: executable,
     pid: child.pid,
     systemRoot: process.env.SYSTEMROOT,
     relaunch,
+    version,
+    currentVersion,
   });
   const operation = run(command, args, { env: { ...environment, ...env }, timeout: 180_000 });
   const result = operation.then(
@@ -152,6 +154,10 @@ try {
   await copyFile(
     join(repository, 'desktop/main/windows-update.mjs'),
     join(source, 'windows-update.mjs'),
+  );
+  await copyFile(
+    join(repository, 'desktop/windows-update-security.mjs'),
+    join(root, 'windows-update-security.mjs'),
   );
   const vaultPath = join(repository, 'src/server/vault-crypto.ts');
   await writeFile(
@@ -245,10 +251,11 @@ app.whenReady().then(async () => {
     setInterval(async () => {
       if (stopping || !await stat(join(root, 'stop')).then(() => true, () => false)) return;
       stopping = true;
-      const update = (await readFile(join(root, 'stop'), 'utf8')).replace(/^stop$/, '');
+      const action = await readFile(join(root, 'stop'), 'utf8');
+      const update = action === 'stop' ? undefined : JSON.parse(action);
       await rm(join(root, 'stop'));
       if (update)
-        try { await startWindowsInstall({ directory: update, appPath: process.execPath, pid: process.pid, systemRoot: process.env.SYSTEMROOT }); }
+        try { await startWindowsInstall({ directory: update.directory, appPath: process.execPath, pid: process.pid, systemRoot: process.env.SYSTEMROOT, version: update.version, currentVersion: app.getVersion() }); }
         catch (error) { await record('error', { message: error.message }); app.exit(1); return; }
       await record('stopped');
       app.exit(0);
@@ -262,7 +269,7 @@ app.whenReady().then(async () => {
 `,
   );
   const installers = {};
-  for (const version of ['1.0.0', '1.0.1']) {
+  for (const version of ['1.0.0', '1.0.1', '1.0.2']) {
     receipt.stage = `packaging ${version}`;
     await writeFile(
       join(source, 'package.json'),
@@ -303,6 +310,23 @@ app.whenReady().then(async () => {
       { timeout: 600_000 },
     );
   }
+  receipt.stage = 'checking installer versions';
+  for (const [version, installer] of Object.entries(installers)) {
+    const productVersion = await run(
+      powershell,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '[System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:NOD_INSTALLER_PATH).ProductVersion',
+      ],
+      {
+        env: { ...environment, NOD_INSTALLER_PATH: installer },
+        output: 'stdout',
+      },
+    );
+    assert.equal(productVersion, version);
+  }
   receipt.stage = 'checking update signatures';
   const signatures = join(root, 'signatures');
   await mkdir(signatures);
@@ -320,6 +344,22 @@ app.whenReady().then(async () => {
   )
     .split(/\r?\n/)
     .filter(Boolean);
+  await run(
+    powershell,
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      "$ErrorActionPreference = 'Stop'; $certificate = Get-Item -LiteralPath ('Cert:\\CurrentUser\\My\\' + $env:NOD_CERTIFICATE); foreach ($file in (ConvertFrom-Json $env:NOD_INSTALLERS)) { $signature = Set-AuthenticodeSignature -LiteralPath $file -Certificate $certificate -HashAlgorithm SHA256 -IncludeChain All; if ($signature.Status -ne 'Valid') { throw \"The fixture installer signature is $($signature.Status).\" } }",
+    ],
+    {
+      env: {
+        ...windowsEnvironment(),
+        NOD_CERTIFICATE: certificates.at(-1),
+        NOD_INSTALLERS: JSON.stringify(Object.values(installers)),
+      },
+    },
+  );
   for (const [name, accepted] of [
     ['unsigned', false],
     ['foreign', false],
@@ -346,11 +386,39 @@ app.whenReady().then(async () => {
         resourcesPath: repository,
         includeRuntime: false,
         fetch: async () => new Response(bytes),
+        currentVersion: '1.0.0',
       },
     );
     if (accepted) await staged;
     else await assert.rejects(staged, { message: 'The Nod update is not signed by n8n GmbH.' });
   }
+  const historical = await readFile(join(signatures, 'n8n.exe'));
+  await assert.rejects(
+    stageWindowsUpdate(
+      {
+        version: '1.0.2',
+        installer: {
+          file: 'nod-Setup-x64.exe',
+          url: 'https://updates.example.invalid/nod-Setup-x64.exe',
+          bytes: historical.length,
+          sha256: createHash('sha256').update(historical).digest('hex'),
+        },
+        runtime: {
+          file: 'nod-Runtime-win32-x64.tar.gz',
+          bytes: 1,
+          sha256: 'a'.repeat(64),
+        },
+      },
+      {
+        directory: join(root, 'staged'),
+        resourcesPath: repository,
+        includeRuntime: false,
+        fetch: async () => new Response(historical),
+        currentVersion: '1.0.0',
+      },
+    ),
+    { message: 'The Nod update installer version does not match the selected release.' },
+  );
   const system = join(process.env.SYSTEMROOT, 'System32/kernel32.dll');
   assert.deepEqual(await unsignedWindowsFiles([system], { release: true }), []);
   assert.equal((await unsignedWindowsFiles([system])).length, 1);
@@ -437,7 +505,7 @@ app.whenReady().then(async () => {
   await run(nsis, [rejectedSource]);
   receipt.stage = 'rejecting failed update';
   const readyBeforeRejection = (await recorded()).filter((entry) => entry.event === 'ready').length;
-  const rejectedUpdate = await replace(rejected);
+  const rejectedUpdate = await replace(rejected, '1.0.1', '1.0.0');
   assert.equal(rejectedUpdate.ok, false, 'A rejected installer must fail without opening Nod.');
   await delay(500);
   assert.equal(
@@ -450,17 +518,24 @@ app.whenReady().then(async () => {
   assert.deepEqual(recovered.files, first.files);
   assert.equal(recovered.keyHash, first.keyHash);
   verifyIdentity(recovered);
-  receipt.stage = 'reinstalling 1.0.0 while it runs';
-  await run(installers['1.0.0'], ['/S', `/D=${installation}`], {
-    env: environment,
-    timeout: 180_000,
-    windowsVerbatimArguments: true,
-    argv0: `"${installers['1.0.0']}"`,
-  });
-  await waitFor((entries) =>
-    entries.find((entry) => entry.event === 'stopped' && entry.pid === child.pid),
+  receipt.stage = 'refusing same-version replacement';
+  const stoppedBeforeSameVersion = (await recorded()).filter(
+    (entry) => entry.event === 'stopped' && entry.pid === child.pid,
+  ).length;
+  await assert.rejects(
+    run(installers['1.0.0'], ['/S', `/D=${installation}`], {
+      env: environment,
+      timeout: 180_000,
+      windowsVerbatimArguments: true,
+      argv0: `"${installers['1.0.0']}"`,
+    }),
   );
-  verifyIdentity(await start());
+  assert.equal(child.exitCode, null);
+  assert.equal(
+    (await recorded()).filter((entry) => entry.event === 'stopped' && entry.pid === child.pid)
+      .length,
+    stoppedBeforeSameVersion,
+  );
   receipt.stage = 'updating to 1.0.1 from the running app';
   const retired = join(installation, 'resources/app/retired/retired.mjs');
   const cachedRuntime = join(installation, 'resources/engine/windows-runtime/guest.tar.gz');
@@ -468,7 +543,10 @@ app.whenReady().then(async () => {
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, 'synthetic');
   }
-  await writeFile(stop, dirname(installers['1.0.1']));
+  await writeFile(
+    stop,
+    JSON.stringify({ directory: dirname(installers['1.0.1']), version: '1.0.1' }),
+  );
   await waitFor((entries) =>
     entries.find((entry) => entry.event === 'stopped' && entry.pid === child.pid),
   );
@@ -484,6 +562,15 @@ app.whenReady().then(async () => {
   await assert.rejects(stat(retired), { code: 'ENOENT' });
   assert.equal(await readFile(cachedRuntime, 'utf8'), 'synthetic');
   verifyIdentity(updated);
+  receipt.stage = 'refusing rollback to 1.0.0';
+  await assert.rejects(
+    run(installers['1.0.0'], ['/S', `/D=${installation}`], {
+      env: environment,
+      timeout: 180_000,
+      windowsVerbatimArguments: true,
+      argv0: `"${installers['1.0.0']}"`,
+    }),
+  );
   receipt.stage = 'installing on quit without relaunch';
   const runningUpdated = await start({ hold: true });
   assert.equal(runningUpdated.version, '1.0.1');
@@ -491,7 +578,7 @@ app.whenReady().then(async () => {
   const readyBeforeQuitInstall = (await recorded()).filter(
     (entry) => entry.event === 'ready',
   ).length;
-  const quitInstall = await replace(dirname(installers['1.0.1']), false);
+  const quitInstall = await replace(dirname(installers['1.0.2']), '1.0.2', '1.0.1', false);
   assert.equal(quitInstall.ok, true, quitInstall.error?.message);
   await delay(500);
   assert.equal(
@@ -499,7 +586,7 @@ app.whenReady().then(async () => {
     readyBeforeQuitInstall,
   );
   const reopened = await start();
-  assert.equal(reopened.version, '1.0.1');
+  assert.equal(reopened.version, '1.0.2');
   assert.deepEqual(reopened.files, first.files);
   assert.equal(reopened.keyHash, first.keyHash);
   verifyIdentity(reopened);
@@ -509,7 +596,7 @@ app.whenReady().then(async () => {
   Object.assign(receipt, {
     passed: true,
     stage: 'completed',
-    versions: ['1.0.0', '1.0.1'],
+    versions: ['1.0.0', '1.0.1', '1.0.2'],
     realPowerShell: true,
     realNsis: true,
     realElectron: true,
